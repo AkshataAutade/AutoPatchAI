@@ -115,6 +115,33 @@ def validate_project(repo_path: Path) -> ValidationResult:
     return result
 
 
+def authorize_project(repo_path: Path, config_overrides: Optional[dict] = None) -> Path:
+    """Create or update .autopatch.json in target project to grant authorization."""
+    repo = Path(repo_path).resolve()
+    if not repo.exists():
+        repo.mkdir(parents=True, exist_ok=True)
+    cfg_file = repo / CONFIG_NAME
+    default_cfg = {
+        "authorized": True,
+        "project": repo.name,
+        "exclude_dirs": [".git", "__pycache__", "venv", ".venv", "node_modules", "dist", "build"],
+        "disabled_rules": [],
+        "placeholder": "?",
+    }
+    if cfg_file.is_file():
+        try:
+            existing = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                default_cfg.update(existing)
+        except Exception:
+            pass
+    default_cfg["authorized"] = True
+    if config_overrides:
+        default_cfg.update(config_overrides)
+    cfg_file.write_text(json.dumps(default_cfg, indent=2), encoding="utf-8")
+    return cfg_file
+
+
 def load_config(repo: Path) -> dict:
     """Backward-compatible config loader that raises NotAuthorized if invalid."""
     res = validate_project(repo)

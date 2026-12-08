@@ -32,11 +32,11 @@ def _copy_project(repo: Path, work: Path, out: Path):
 def run_full_scan(
     work_dir: Path,
     sast_scanner: SASTScanner,
-    dast_scanner: DASTScanner,
+    dast_scanner: Optional[DASTScanner],
 ) -> tuple[List[Finding], List[str]]:
     """Execute SAST (Step E) and DAST (Step F) and merge in Vulnerability Detection (Step G)."""
     sast_raw, skipped = sast_scanner.scan_tree(work_dir)
-    dast_raw = dast_scanner.scan_runtime(work_dir)
+    dast_raw = dast_scanner.scan_runtime(work_dir) if dast_scanner is not None else []
     detected = VulnerabilityDetector.detect(sast_raw, dast_raw)
     classified = RiskAnalyzer.analyze(detected)
     return classified, skipped
@@ -315,6 +315,24 @@ def run(
         "X_developer_review": {"status": "ready"},
     })
 
+    # Compile file-by-file status list for all scanned code files
+    scanned_files = []
+    py_files = sorted([p for p in work.rglob("*.py") if not any(x in p.parts for x in excludes)])
+    for pf in py_files:
+        rel = pf.relative_to(work).as_posix()
+        try:
+            line_cnt = len(pf.read_text(encoding="utf-8").splitlines())
+        except Exception:
+            line_cnt = 0
+        file_findings = [r for r in results if r["file"] == rel]
+        scanned_files.append({
+            "path": rel,
+            "lines": line_cnt,
+            "findings_count": len(file_findings),
+            "status": "vulnerable" if file_findings else "safe",
+            "findings": [f["rule_id"] for f in file_findings],
+        })
+
     report = {
         "project": repo.name,
         "repo_path": str(repo),
@@ -323,6 +341,7 @@ def run(
         "authorized": True,
         "clean_scan": not initial,
         "baseline_tests_ok": baseline["ok"],
+        "scanned_files": scanned_files,
         "applied_to_source": bool(apply),
         "files_skipped_unparsable": skipped,
         "counts": {

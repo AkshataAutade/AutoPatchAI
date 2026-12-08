@@ -1,0 +1,15 @@
+{
+  "authorized": true,
+  "project": "HealthWay-AI-master",
+  "exclude_dirs": [
+    ".git",
+    "__pycache__",
+    "venv",
+    ".venv",
+    "node_modules",
+    "dist",
+    "build"
+  ],
+  "disabled_rules": [],
+  "placeholder": "?"
+}

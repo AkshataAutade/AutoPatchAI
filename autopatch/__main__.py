@@ -18,8 +18,8 @@ def main():
     ap.add_argument(
         "project",
         nargs="?",
-        default="examples/vulnerable_app",
-        help="Path to an authorized project directory (default: examples/vulnerable_app)",
+        default=None,
+        help="Path to an authorized project directory (default: examples/vulnerable_app for scan, current dir for --serve)",
     )
     ap.add_argument(
         "--out",
@@ -50,6 +50,11 @@ def main():
         help="Disable AI-Assisted Analysis / RAG extension",
     )
     ap.add_argument(
+        "--authorize",
+        action="store_true",
+        help="Automatically authorize target folder by writing .autopatch.json before scanning",
+    )
+    ap.add_argument(
         "--review",
         action="store_true",
         help="Launch interactive terminal Developer Review mode after scanning",
@@ -70,12 +75,20 @@ def main():
 
     # Serve mode
     if args.serve:
-        start_server(port=args.port, project_dir=Path(args.project), output_dir=Path(args.out))
+        serve_root = Path(args.project) if args.project else Path.cwd()
+        start_server(port=args.port, project_dir=serve_root, output_dir=Path(args.out))
         return 0
+
+    project_arg = args.project or "examples/vulnerable_app"
+
+    if args.authorize:
+        from .validator import authorize_project
+        cfg_written = authorize_project(Path(project_arg))
+        print(f"Granted authorization for '{project_arg}' ({cfg_written}).")
 
     try:
         rep = run(
-            repo=args.project,
+            repo=project_arg,
             out=args.out,
             apply=args.apply,
             test_cmd=args.test_cmd,
@@ -105,7 +118,7 @@ def main():
 
     # Developer Review mode
     if args.review:
-        run_cli_review(rep, Path(args.project))
+        run_cli_review(rep, Path(project_arg))
 
     return 0
 

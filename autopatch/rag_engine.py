@@ -154,6 +154,134 @@ class RAGExtension:
 
         return None
 
+    def customize_patch(
+        self,
+        source_code: str,
+        finding: Finding,
+        user_instruction: str,
+        ctx: Dict[str, Any],
+    ) -> Tuple[Optional[str], str, Optional[str]]:
+        """Customize an existing patch using specific developer instructions or comments.
+        Returns (patched_source, explanation, diff_string).
+        """
+        import difflib
+        lines = source_code.splitlines()
+        inst = user_instruction.strip()
+        lower_inst = inst.lower()
+
+        # AP006 (Secrets) with custom env var or key name
+        if finding.rule_id == "AP006":
+            line_idx = max(0, min(finding.line - 1, len(lines) - 1))
+            line = lines[line_idx]
+            m = re.match(r"""^\s*([A-Za-z_]\w*)\s*=\s*(['"])(.*?)\2""", line)
+            var_name = m.group(1) if m else "SECRET_KEY"
+            
+            # Check if user specified a custom env var name, e.g. "Use MY_CUSTOM_SECRET"
+            env_match = re.search(r'\b([A-Z0-9_]{3,})\b', inst)
+            custom_env = env_match.group(1) if env_match else var_name
+
+            indent = len(line) - len(line.lstrip())
+            spaces = " " * indent
+            
+            # Check if user asked for a default fallback
+            fallback_match = re.search(r'fallback\s*[:=]?\s*["\']([^"\']+)["\']', inst, re.I)
+            fallback_val = fallback_match.group(1) if fallback_match else ""
+            
+            new_line = f'{spaces}{var_name} = os.environ.get("{custom_env}", "{fallback_val}")'
+            lines[line_idx] = new_line
+            patched = "\n".join(lines)
+            if "import os" not in patched:
+                patched = "import os\n" + patched
+
+            diff = "".join(difflib.unified_diff(
+                source_code.splitlines(True), patched.splitlines(True),
+                f"a/{finding.file}", f"b/{finding.file}"
+            ))
+            return patched, f"Customized patch based on developer comment: configured os.environ.get('{custom_env}', '{fallback_val}').", diff
+
+        # AP003 (Cryptography) with custom algorithm request (sha512, argon2, sha384, etc.)
+        if finding.rule_id == "AP003":
+            line_idx = max(0, min(finding.line - 1, len(lines) - 1))
+            line = lines[line_idx]
+            target_algo = "sha256"
+            for algo in ["sha512", "sha384", "sha256", "blake2b"]:
+                if algo in lower_inst:
+                    target_algo = algo
+                    break
+            
+            new_line = re.sub(r'hashlib\.(md5|sha1)\(', f'hashlib.{target_algo}(', line)
+            lines[line_idx] = new_line
+            patched = "\n".join(lines)
+            diff = "".join(difflib.unified_diff(
+                source_code.splitlines(True), patched.splitlines(True),
+                f"a/{finding.file}", f"b/{finding.file}"
+            ))
+            return patched, f"Customized patch based on developer comment: upgraded hash to hashlib.{target_algo}.", diff
+
+        # AP002 (eval injection) with custom handling
+        if finding.rule_id == "AP002":
+            line_idx = max(0, min(finding.line - 1, len(lines) - 1))
+            line = lines[line_idx]
+            if "json" in lower_inst:
+                new_line = re.sub(r'\beval\((.*?)\)', r'json.loads(\1)', line)
+                lines[line_idx] = new_line
+                patched = "\n".join(lines)
+                if "import json" not in patched:
+                    patched = "import json\n" + patched
+                diff = "".join(difflib.unified_diff(
+                    source_code.splitlines(True), patched.splitlines(True),
+                    f"a/{finding.file}", f"b/{finding.file}"
+                ))
+                return patched, "Customized patch based on developer comment: replaced eval with json.loads.", diff
+            else:
+                new_line = re.sub(r'\beval\((.*?)\)', r'ast.literal_eval(\1)', line)
+                lines[line_idx] = new_line
+                patched = "\n".join(lines)
+                if "import ast" not in patched:
+                    patched = "import ast\n" + patched
+                diff = "".join(difflib.unified_diff(
+                    source_code.splitlines(True), patched.splitlines(True),
+                    f"a/{finding.file}", f"b/{finding.file}"
+                ))
+                return patched, "Customized patch based on developer comment: applied ast.literal_eval.", diff
+
+        # AP001 (SQL Injection) with custom placeholder or variable
+        if finding.rule_id == "AP001":
+            line_idx = max(0, min(finding.line - 1, len(lines) - 1))
+            line = lines[line_idx]
+            placeholder = "%s" if ("%s" in inst or "mysql" in lower_inst or "postgres" in lower_inst) else "?"
+            
+            # If user asks to wrap in try-except
+            if "try" in lower_inst or "except" in lower_inst:
+                indent = len(line) - len(line.lstrip())
+                spaces = " " * indent
+                wrapped = [
+                    f"{spaces}try:",
+                    f"    {line}",
+                    f"{spaces}except Exception as err:",
+                    f'{spaces}    print(f"Database error: {{err}}")',
+                    f"{spaces}    raise",
+                ]
+                lines[line_idx] = "\n".join(wrapped)
+                patched = "\n".join(lines)
+                diff = "".join(difflib.unified_diff(
+                    source_code.splitlines(True), patched.splitlines(True),
+                    f"a/{finding.file}", f"b/{finding.file}"
+                ))
+                return patched, "Customized patch based on developer comment: wrapped database execution in try/except block.", diff
+
+        # Generic comment / instructions: Add developer audit annotation
+        line_idx = max(0, min(finding.line - 1, len(lines) - 1))
+        indent = len(lines[line_idx]) - len(lines[line_idx].lstrip())
+        spaces = " " * indent
+        lines.insert(line_idx, f"{spaces}# [AutoPatch AI - Developer Note]: {inst}")
+        patched = "\n".join(lines)
+        diff = "".join(difflib.unified_diff(
+            source_code.splitlines(True), patched.splitlines(True),
+            f"a/{finding.file}", f"b/{finding.file}"
+        ))
+        return patched, f"Appended developer instructions annotation: {inst}", diff
+
     def _call_gemini_patch(self, api_key: str, source_code: str, finding: Finding, ctx: Dict[str, Any]) -> Optional[Tuple[str, str]]:
         # Hook for remote Gemini API when configured
         return None

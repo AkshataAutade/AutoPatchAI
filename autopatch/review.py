@@ -45,14 +45,26 @@ def run_cli_review(report: Dict[str, Any], project_root: Path):
         if ai_exp:
             print("\n[AI/RAG Explanation Available]")
 
-        print("\nOptions: [n]ext finding, [v]iew AI analysis, [q]uit review")
+        print("\nOptions: [n]ext finding, [v]iew AI analysis, [a]pply patch to source, [q]uit review")
         try:
-            choice = input("Enter choice (n/v/q) [n]: ").strip().lower()
+            choice = input("Enter choice (n/v/a/q) [n]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting review.")
             break
 
-        if choice == "v" and ai_exp:
+        if choice == "a":
+            if f.get("status") != "accepted":
+                print("Cannot apply: this patch was not accepted by test & rescan verification.")
+            else:
+                work_f = Path("autopatch-out/work") / f["file"]
+                repo_f = project_root / f["file"]
+                if work_f.is_file() and repo_f.is_file():
+                    import shutil
+                    shutil.copyfile(work_f, repo_f)
+                    print(f"\033[92mSuccessfully applied verified patch to {repo_f}!\033[0m")
+                else:
+                    print(f"Error locating file {f['file']}")
+        elif choice == "v" and ai_exp:
             print("\n--- AI-Assisted Security Analysis & RAG Context ---")
             print(ai_exp)
             print("-" * 50)

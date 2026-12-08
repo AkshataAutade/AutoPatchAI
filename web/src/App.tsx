@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity, AlertTriangle,
   Check, CheckCircle2, ChevronRight,
-  Code2, Download, FileCode2,
+  Code2, Download, FileCode2, FolderOpen,
   Filter, GitBranch, Layers3, Play,
   RefreshCw, Search, Shield, ShieldAlert,
   ShieldCheck, Sparkles, Terminal, X,
@@ -33,6 +33,16 @@ interface FindingRecord {
   remediation_seconds?: number
   test_output?: string
   safety_validation_ok?: boolean
+  developer_comment?: string
+  developer_instruction?: string
+}
+
+interface ScannedFile {
+  path: string
+  lines: number
+  findings_count: number
+  status: 'safe' | 'vulnerable'
+  findings: string[]
 }
 
 interface ScanReport {
@@ -57,6 +67,7 @@ interface ScanReport {
     total_seconds: number
   }
   findings: FindingRecord[]
+  scanned_files?: ScannedFile[]
   flow_execution?: Record<string, any>
 }
 
@@ -69,6 +80,12 @@ const fallbackReport: ScanReport = {
   authorized: true,
   clean_scan: false,
   baseline_tests_ok: true,
+  scanned_files: [
+    { path: 'app/config.py', lines: 5, findings_count: 2, status: 'vulnerable', findings: ['AP006', 'DAST001'] },
+    { path: 'app/db.py', lines: 25, findings_count: 3, status: 'vulnerable', findings: ['AP001'] },
+    { path: 'app/utils.py', lines: 18, findings_count: 3, status: 'vulnerable', findings: ['AP002', 'AP003'] },
+    { path: 'app/__init__.py', lines: 1, findings_count: 0, status: 'safe', findings: [] },
+  ],
   counts: {
     found: 8,
     sast_count: 7,
@@ -233,26 +250,220 @@ const fallbackReport: ScanReport = {
 
 function App() {
   const [report, setReport] = useState<ScanReport>(fallbackReport)
-  const [activeTab, setActiveTab] = useState<'flow' | 'review'>('flow')
+  const [activeTab, setActiveTab] = useState<'flow' | 'review' | 'files'>('review')
   const [selectedFingerprint, setSelectedFingerprint] = useState<string>('ce77487630')
   const [query, setQuery] = useState('')
   const [severityFilter, setSeverityFilter] = useState('all')
   const [scannerFilter, setScannerFilter] = useState<'all' | 'SAST' | 'DAST'>('all')
   const [statusFilter, setStatusFilter] = useState('all')
+  const [fileFilter, setFileFilter] = useState<string | null>(null)
   const [scanning, setScanning] = useState(false)
   const [notice, setNotice] = useState('')
+  const [scanStatus, setScanStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const [projectPath, setProjectPath] = useState('examples/vulnerable_app')
+  const [autoAuthorize, setAutoAuthorize] = useState(true)
+  const [userInstruction, setUserInstruction] = useState('')
+  const [customizing, setCustomizing] = useState(false)
+  const [uploadingFolder, setUploadingFolder] = useState(false)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+  const [availableProjects, setAvailableProjects] = useState<Array<{ name: string; path: string }>>([
+    { name: 'examples/vulnerable_app (Sample Vulnerable App)', path: 'examples/vulnerable_app' },
+  ])
 
-  // Try to load real report from backend API on mount
+  function refreshProjects() {
+    fetch('/api/projects')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((d) => {
+        if (d && d.projects && d.projects.length > 0) {
+          setAvailableProjects(d.projects)
+        }
+      })
+      .catch(() => {})
+  }
+
+  async function handleFolderSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const fileList = e.target.files
+    if (!fileList || fileList.length === 0) return
+
+    setUploadingFolder(true)
+    setScanning(true)
+    const firstRel = fileList[0].webkitRelativePath || fileList[0].name
+    const folderName = firstRel.split('/')[0] || 'uploaded_project'
+    setNotice(`Reading and analyzing files from "${folderName}" on this device...`)
+
+    const filesToUpload: Array<{ path: string; content: string }> = []
+    const allowedExts = new Set(['.py', '.json', '.md', '.txt', '.yaml', '.yml', '.ini', '.cfg', '.env', '.sh', '.sql', '.toml'])
+
+    for (let i = 0; i < fileList.length; i++) {
+      const file = fileList[i]
+      const rel = file.webkitRelativePath || file.name
+      const dotIdx = file.name.lastIndexOf('.')
+      const ext = dotIdx >= 0 ? file.name.substring(dotIdx).toLowerCase() : ''
+
+      if (
+        rel.includes('/.git/') ||
+        rel.includes('/__pycache__/') ||
+        rel.includes('/node_modules/') ||
+        rel.includes('/venv/') ||
+        rel.includes('/.venv/') ||
+        file.size > 500 * 1024
+      ) {
+        continue
+      }
+
+      if (allowedExts.has(ext) || file.name === '.autopatch.json') {
+        try {
+          const content = await file.text()
+          const parts = rel.split('/')
+          const innerPath = parts.length > 1 ? parts.slice(1).join('/') : file.name
+          filesToUpload.push({ path: innerPath, content })
+        } catch {}
+      }
+    }
+
+    if (filesToUpload.length === 0) {
+      setNotice(`No supported code files found in selected folder.`)
+      setUploadingFolder(false)
+      setScanning(false)
+      return
+    }
+
+    try {
+      const res = await fetch('/api/upload_folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project_name: folderName,
+          files: filesToUpload,
+        }),
+      })
+      const data = await res.json()
+      if (res.ok && data.report) {
+        setReport(data.report)
+        setFileFilter(null)
+        setProjectPath(data.project_path || folderName)
+        setSelectedFingerprint(data.report.findings?.[0]?.fingerprint ?? '')
+        refreshProjects()
+        const msg = `Scanned "${folderName}" (${data.uploaded_files_count} files): ${data.report.counts.found} finding(s)`
+        setScanStatus({ ok: true, text: msg })
+        setNotice(msg)
+      } else {
+        const errMsg = `Upload & scan error: ${data.error || 'Server error'}`
+        setScanStatus({ ok: false, text: errMsg })
+        setNotice(errMsg)
+      }
+    } catch {
+      const errMsg = 'Could not connect to server to upload and scan folder.'
+      setScanStatus({ ok: false, text: errMsg })
+      setNotice(errMsg)
+    } finally {
+      setUploadingFolder(false)
+      setScanning(false)
+      if (folderInputRef.current) {
+        folderInputRef.current.value = ''
+      }
+    }
+  }
+
+  async function handleAuthorizeProject() {
+    try {
+      const res = await fetch('/api/project/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: projectPath }),
+      })
+      const data = await res.json()
+      if (res.ok) {
+        setNotice(data.message || `Authorized ${projectPath}! Ready to scan.`)
+      } else {
+        setNotice(`Authorization failed: ${data.error || 'Server error'}`)
+      }
+    } catch {
+      setNotice('Could not connect to server to authorize.')
+    }
+  }
+
+  async function handleCustomizePatch() {
+    if (!selectedFinding || !userInstruction.trim()) return
+    setCustomizing(true)
+    setNotice(`Customizing patch with: "${userInstruction}"...`)
+    try {
+      const res = await fetch('/api/patch/customize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fingerprint: selectedFinding.fingerprint,
+          instruction: userInstruction,
+        }),
+      })
+      const data = await res.json()
+      if (res.ok && data.finding) {
+        setReport((prev) => ({
+          ...prev,
+          findings: prev.findings.map((f) =>
+            f.fingerprint === selectedFinding.fingerprint ? { ...f, ...data.finding } : f
+          ),
+        }))
+        setNotice(data.explanation || 'Patch customized according to your instructions!')
+        setUserInstruction('')
+      } else {
+        setNotice(`Customization failed: ${data.error || 'Server error'}`)
+      }
+    } catch {
+      setNotice('Could not reach server to customize patch.')
+    } finally {
+      setCustomizing(false)
+    }
+  }
+
+  async function handlePatchDecision(decision: 'accepted' | 'rejected') {
+    if (!selectedFinding) return
+    try {
+      const res = await fetch('/api/patch/decision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fingerprint: selectedFinding.fingerprint,
+          decision,
+          comment: userInstruction,
+        }),
+      })
+      const data = await res.json()
+      if (res.ok) {
+        setReport((prev) => ({
+          ...prev,
+          counts: data.counts || prev.counts,
+          findings: prev.findings.map((f) =>
+            f.fingerprint === selectedFinding.fingerprint
+              ? { ...f, status: decision, developer_comment: userInstruction }
+              : f
+          ),
+        }))
+        setNotice(`Finding marked as ${decision}. ${userInstruction ? 'Comment saved.' : ''}`)
+        setUserInstruction('')
+      } else {
+        setNotice(`Update failed: ${data.error || 'Server error'}`)
+      }
+    } catch {
+      setNotice(`Finding marked as ${decision} (local mode).`)
+    }
+  }
+
+  // Try to load real report and available projects from backend API on mount
   useEffect(() => {
+    refreshProjects()
+
     fetch('/api/report')
-      .then((res) => res.ok ? res.json() : null)
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data && data.findings) {
           setReport(data)
-          if (data.findings.length > 0) {
-            setSelectedFingerprint(data.findings[0].fingerprint)
+          if (data.repo_path) {
+            setProjectPath(data.repo_path)
+          } else if (data.project) {
+            setProjectPath(data.project)
           }
+          setSelectedFingerprint(data.findings[0]?.fingerprint ?? '')
         }
       })
       .catch(() => {
@@ -272,41 +483,46 @@ function App() {
       const matchSev = severityFilter === 'all' || f.severity.toLowerCase() === severityFilter.toLowerCase()
       const matchScanner = scannerFilter === 'all' || f.scanner_type === scannerFilter
       const matchStatus = statusFilter === 'all' || f.status === statusFilter
-      return matchText && matchSev && matchScanner && matchStatus
+      const matchFile = !fileFilter || f.file === fileFilter
+      return matchText && matchSev && matchScanner && matchStatus && matchFile
     })
-  }, [report.findings, query, severityFilter, scannerFilter, statusFilter])
+  }, [report.findings, query, severityFilter, scannerFilter, statusFilter, fileFilter])
 
   const selectedFinding = useMemo(() => {
     return report.findings.find((f) => f.fingerprint === selectedFingerprint) ?? filteredFindings[0]
   }, [report.findings, selectedFingerprint, filteredFindings])
 
-  async function handleRunScan() {
+  async function handleRunScan(targetOverride?: string) {
+    const targetToScan = typeof targetOverride === 'string' ? targetOverride : projectPath
     setScanning(true)
-    setNotice(`Executing AutoPatch pipeline on ${projectPath}...`)
+    setScanStatus(null)
+    setNotice(`Executing AutoPatch pipeline on ${targetToScan}...`)
     try {
       const res = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ project: projectPath, enable_dast: true, enable_ai: true }),
+        body: JSON.stringify({ project: targetToScan, enable_dast: true, enable_ai: true, auto_authorize: autoAuthorize }),
       })
       if (res.ok) {
         const body = await res.json()
         if (body.report) {
           setReport(body.report)
-          if (body.report.findings?.length > 0) {
-            setSelectedFingerprint(body.report.findings[0].fingerprint)
-          }
-          setNotice(`Scan completed in ${body.report.metrics?.total_seconds}s! Found ${body.report.counts.found} findings.`)
+          setFileFilter(null)
+          setSelectedFingerprint(body.report.findings?.[0]?.fingerprint ?? '')
+          const msg = `Scanned "${body.report.project}" in ${body.report.metrics?.total_seconds}s: ${body.report.counts.found} finding(s)`
+          setScanStatus({ ok: true, text: msg })
+          setNotice(msg)
         }
       } else {
         const err = await res.json()
-        setNotice(`Scan error: ${err.error || 'Server error'}`)
+        const errMsg = `Scan error: ${err.error || 'Server error'}`
+        setScanStatus({ ok: false, text: errMsg })
+        setNotice(errMsg)
       }
     } catch {
-      // Local simulated run if server not running
-      setTimeout(() => {
-        setNotice('Pipeline executed successfully (Live Demonstration Mode).')
-      }, 1500)
+      const errMsg = 'Cannot reach AutoPatch backend on /api/scan. Make sure the Python server (port 8765) is running.'
+      setScanStatus({ ok: false, text: errMsg })
+      setNotice(errMsg)
     } finally {
       setScanning(false)
     }
@@ -387,20 +603,142 @@ function App() {
             <span>Developer Review</span>
             <span className="nav-count">{c.found}</span>
           </button>
+          <button
+            type="button"
+            className={`nav-item ${activeTab === 'files' ? 'active' : ''}`}
+            onClick={() => setActiveTab('files')}
+          >
+            <FileCode2 size={18} />
+            <span>Project Files</span>
+            <span className="nav-count">{report.scanned_files?.length || 4}</span>
+          </button>
         </nav>
 
-        <div className="side-label">TARGET REPOSITORY</div>
-        <div style={{ padding: '0.5rem', background: '#0f172a', borderRadius: '6px', border: '1px solid #1f293d', marginBottom: '1rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem', color: '#94a3b8', marginBottom: '0.4rem' }}>
-            <FileCode2 size={14} />
-            <span>Project Path:</span>
+        <div className="side-label">OPEN PROJECT FOLDER</div>
+        <div style={{ padding: '0.65rem', background: '#0f172a', borderRadius: '8px', border: '1px solid #1f293d', marginBottom: '1rem' }}>
+          {/* Native HTML5 Folder Picker for ANY PC / Laptop / Device */}
+          <input
+            type="file"
+            ref={folderInputRef}
+            onChange={handleFolderSelect}
+            // @ts-expect-error webkitdirectory is standard in browsers
+            webkitdirectory=""
+            directory=""
+            multiple
+            style={{ display: 'none' }}
+          />
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => folderInputRef.current?.click()}
+            disabled={uploadingFolder || scanning}
+            style={{
+              width: '100%',
+              justifyContent: 'center',
+              fontSize: '0.82rem',
+              padding: '7px 10px',
+              marginBottom: '0.75rem',
+              background: 'rgba(56, 189, 248, 0.12)',
+              color: '#38bdf8',
+              border: '1px solid #38bdf8',
+              fontWeight: 600,
+            }}
+            title="Select any folder from your computer or laptop"
+          >
+            {uploadingFolder ? <RefreshCw className="spin" size={14} /> : <FolderOpen size={14} />}
+            <span>{uploadingFolder ? 'Reading Device Files...' : '📁 Browse Folder from This Device'}</span>
+          </button>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.75rem', color: '#94a3b8', marginBottom: '0.35rem' }}>
+            <FileCode2 size={13} />
+            <span>Or Select Discovered Project:</span>
+          </div>
+
+          {/* Quick Select Project Dropdown */}
+          <select
+            value={projectPath}
+            onChange={(e) => setProjectPath(e.target.value)}
+            style={{
+              width: '100%',
+              background: '#030712',
+              border: '1px solid #334155',
+              borderRadius: '4px',
+              color: '#38bdf8',
+              padding: '6px 8px',
+              fontSize: '0.8rem',
+              marginBottom: '0.5rem',
+              cursor: 'pointer',
+              fontWeight: 600,
+            }}
+          >
+            {availableProjects.map((p) => (
+              <option key={p.path} value={p.path}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.75rem', color: '#64748b', marginBottom: '0.25rem' }}>
+            <span>Or Enter Custom Path:</span>
           </div>
           <input
             type="text"
             value={projectPath}
             onChange={(e) => setProjectPath(e.target.value)}
-            style={{ width: '100%', background: '#030712', border: '1px solid #334155', borderRadius: '4px', color: '#f8fafc', padding: '4px 8px', fontSize: '0.8rem' }}
+            placeholder="e.g. C:\projects\my-app"
+            style={{
+              width: '100%',
+              background: '#030712',
+              border: '1px solid #334155',
+              borderRadius: '4px',
+              color: '#f8fafc',
+              padding: '5px 8px',
+              fontSize: '0.78rem',
+              marginBottom: '0.5rem',
+            }}
           />
+
+          <button
+            type="button"
+            className="primary-button"
+            onClick={handleRunScan}
+            disabled={scanning}
+            style={{ width: '100%', justifyContent: 'center', fontSize: '0.82rem', padding: '6px 10px', marginBottom: '0.4rem' }}
+          >
+            {scanning ? <RefreshCw className="spin" size={14} /> : <Play size={14} fill="currentColor" />}
+            <span>{scanning ? 'Scanning...' : 'Open & Scan Project'}</span>
+          </button>
+
+          <div style={{ display: 'flex', gap: '0.4rem', marginTop: '0.2rem' }}>
+            <button
+              type="button"
+              onClick={handleAuthorizeProject}
+              style={{
+                background: '#1e293b',
+                color: '#94a3b8',
+                border: '1px solid #334155',
+                borderRadius: '4px',
+                padding: '3px 6px',
+                fontSize: '0.7rem',
+                cursor: 'pointer',
+                width: '100%',
+              }}
+              title="Ensures .autopatch.json exists in target directory"
+            >
+              Verify Auth
+            </button>
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginTop: '0.4rem', fontSize: '0.7rem', color: '#94a3b8', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={autoAuthorize}
+              onChange={(e) => setAutoAuthorize(e.target.checked)}
+              style={{ accentColor: '#0284c7' }}
+            />
+            <span>Auto-authorize on Scan</span>
+          </label>
         </div>
 
         <div className="sidebar-spacer" />
@@ -701,6 +1039,13 @@ function App() {
                   </select>
                 </div>
 
+                {fileFilter && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', background: '#0284c7', color: 'white', padding: '0.2rem 0.6rem', borderRadius: '4px', fontSize: '0.8rem' }}>
+                    <span>File: {fileFilter}</span>
+                    <button type="button" onClick={() => setFileFilter(null)} style={{ background: 'transparent', border: 'none', color: 'white', cursor: 'pointer' }}>×</button>
+                  </div>
+                )}
+
                 <div style={{ marginLeft: 'auto', fontSize: '0.82rem', color: '#94a3b8' }}>
                   Showing {filteredFindings.length} of {report.findings.length} findings
                 </div>
@@ -822,6 +1167,87 @@ function App() {
                       </div>
                     )}
 
+                    {/* Interactive Developer Decision & Custom Comment Box */}
+                    <div className="detail-box" style={{ background: '#0f172a', border: '1px solid #38bdf8', marginTop: '1.25rem', borderRadius: '8px', padding: '1rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#38bdf8', marginBottom: '0.4rem', fontWeight: 600 }}>
+                        <Sparkles size={16} />
+                        <span>Interactive Developer Decision & Custom Comment Box</span>
+                      </div>
+                      <p style={{ fontSize: '0.82rem', color: '#94a3b8', marginBottom: '0.75rem' }}>
+                        How would you like to handle this vulnerability? You can proceed with the automated fix, reject it, or tell AutoPatch exactly what you want to change in the comment box below.
+                      </p>
+                      
+                      <textarea
+                        value={userInstruction}
+                        onChange={(e) => setUserInstruction(e.target.value)}
+                        placeholder="Type your custom instructions or comments here (e.g., 'Use os.getenv with fallback DB_PASS', 'Upgrade hash to sha512', 'Wrap database query in try-except block', 'Change variable name', etc.)..."
+                        rows={3}
+                        style={{
+                          width: '100%',
+                          background: '#030712',
+                          border: '1px solid #334155',
+                          borderRadius: '6px',
+                          color: '#f8fafc',
+                          padding: '8px 12px',
+                          fontSize: '0.84rem',
+                          fontFamily: 'inherit',
+                          resize: 'vertical',
+                          marginBottom: '0.75rem',
+                        }}
+                      />
+                      
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          className="primary-button"
+                          onClick={handleCustomizePatch}
+                          disabled={customizing || !userInstruction.trim()}
+                          style={{ fontSize: '0.8rem', padding: '6px 12px' }}
+                          title="AutoPatch AI modifies the patch based on your instructions"
+                        >
+                          <Sparkles size={14} />
+                          <span>{customizing ? 'Synthesizing...' : 'Regenerate Patch with My Instructions'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="approve-button"
+                          onClick={handleApplyToSource}
+                          style={{ fontSize: '0.8rem', padding: '6px 12px' }}
+                          title="Apply the current patch to your project copy"
+                        >
+                          <Check size={14} /> Proceed & Apply to Source
+                        </button>
+
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => handlePatchDecision('rejected')}
+                          style={{ fontSize: '0.8rem', padding: '6px 12px', color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.4)' }}
+                          title="Reject the fix and keep original code"
+                        >
+                          <X size={14} /> Reject / Keep Original
+                        </button>
+
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => handlePatchDecision('accepted')}
+                          disabled={!userInstruction.trim()}
+                          style={{ fontSize: '0.8rem', padding: '6px 12px' }}
+                          title="Save your note into the audit report"
+                        >
+                          <CheckCircle2 size={14} /> Save Comment Note
+                        </button>
+                      </div>
+
+                      {(selectedFinding.developer_instruction || selectedFinding.developer_comment) && (
+                        <div style={{ marginTop: '0.75rem', padding: '0.5rem 0.75rem', background: 'rgba(56, 189, 248, 0.1)', borderRadius: '4px', fontSize: '0.8rem', color: '#38bdf8' }}>
+                          <strong>Active Developer Note:</strong> {selectedFinding.developer_instruction || selectedFinding.developer_comment}
+                        </div>
+                      )}
+                    </div>
+
                     {/* Developer Review Action Controls */}
                     <div className="detail-actions">
                       {selectedFinding.status === 'accepted' && (
@@ -854,6 +1280,105 @@ function App() {
                     Select a finding to inspect diff and AI analysis.
                   </div>
                 )}
+              </div>
+            </section>
+          )}
+
+          {/* TAB 3: Project Files & Code Pages Overview */}
+          {activeTab === 'files' && (
+            <section className="card" style={{ background: '#111827', borderRadius: '8px', border: '1px solid #1f293d', padding: '1.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+                <div>
+                  <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#38bdf8' }}>
+                    <FileCode2 size={18} /> Project Files & Code Pages Analyzed
+                  </h3>
+                  <p style={{ fontSize: '0.85rem', color: '#94a3b8', marginTop: '0.2rem' }}>
+                    AutoPatch AI recursively checks each and every file in <strong>{report.project}</strong>. Inspect file status or click to review issues.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={handleRunScan}
+                  disabled={scanning}
+                >
+                  <RefreshCw className={scanning ? 'spin' : ''} size={14} />
+                  <span>Rescan All Files</span>
+                </button>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '1rem' }}>
+                {(report.scanned_files || [
+                  { path: 'app/config.py', lines: 5, findings_count: 2, status: 'vulnerable' as const, findings: ['AP006', 'DAST001'] },
+                  { path: 'app/db.py', lines: 25, findings_count: 3, status: 'vulnerable' as const, findings: ['AP001'] },
+                  { path: 'app/utils.py', lines: 18, findings_count: 3, status: 'vulnerable' as const, findings: ['AP002', 'AP003'] },
+                  { path: 'app/__init__.py', lines: 1, findings_count: 0, status: 'safe' as const, findings: [] },
+                ]).map((file) => {
+                  const isSafe = file.status === 'safe' || file.findings_count === 0
+                  return (
+                    <div
+                      key={file.path}
+                      style={{
+                        background: '#0f172a',
+                        border: isSafe ? '1px solid #1f293d' : '1px solid rgba(239, 68, 68, 0.4)',
+                        borderRadius: '6px',
+                        padding: '1rem',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.6rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600, color: '#f8fafc', fontSize: '0.9rem' }}>
+                          <Code2 size={16} color={isSafe ? '#10b981' : '#f87171'} />
+                          <span>{file.path}</span>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: '0.72rem',
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: '9999px',
+                            background: isSafe ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                            color: isSafe ? '#10b981' : '#ef4444',
+                            border: isSafe ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(239, 68, 68, 0.3)',
+                          }}
+                        >
+                          {isSafe ? '✓ SAFE' : `⚠ ${file.findings_count} ISSUES`}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: '0.8rem', color: '#94a3b8', display: 'flex', gap: '1rem' }}>
+                        <span>Lines of code: <strong>{file.lines}</strong></span>
+                        <span>Vulnerabilities: <strong>{file.findings_count}</strong></span>
+                      </div>
+
+                      {file.findings && file.findings.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
+                          {file.findings.map((f, i) => (
+                            <span key={i} style={{ background: '#1e293b', color: '#38bdf8', fontSize: '0.72rem', padding: '1px 6px', borderRadius: '4px' }}>
+                              {f}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {!isSafe && (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          style={{ marginTop: 'auto', fontSize: '0.78rem', padding: '5px 8px', justifyContent: 'center' }}
+                          onClick={() => {
+                            setFileFilter(file.path)
+                            setActiveTab('review')
+                          }}
+                        >
+                          Inspect &amp; Fix Issues in {file.path.split('/').pop()} →
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
             </section>
           )}
